@@ -96,7 +96,7 @@ LOG = logging.getLogger(__name__)
 
 # 1. Single-slot latest-frame reader using zero-copy readinto().
 class FreshFrameReader:
-    def __init__(self, cmd, width, height):
+    def __init__(self, cmd, width, height, stderr=None):
         self.shape = (height, width, 3)
         self.cond = threading.Condition()
         self.frame = None
@@ -108,7 +108,7 @@ class FreshFrameReader:
         self.frames_read_failed = 0
         self.received_times = deque()
 
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, start_new_session=True)
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr, start_new_session=True)
         self.started_ns = time.perf_counter_ns()
         self.thread = threading.Thread(target=self._update, daemon=True)
         self.thread.start()
@@ -486,10 +486,9 @@ def main():
 
     dec_log = (OUT_DIR / "ffmpeg_dec.log").open("wb")
     enc_log = (OUT_DIR / "ffmpeg_enc.log").open("wb")
+    f_read = f_drop = f_fail = 0
     try:
-        reader = FreshFrameReader(decoder_cmd, width, height)
-        # Swap decoder stderr to file via Popen redirection
-        reader.release()
+        reader = FreshFrameReader(decoder_cmd, width, height, dec_log)
         reader.proc = subprocess.Popen(decoder_cmd, stdout=subprocess.PIPE, stderr=dec_log, start_new_session=True)
         reader.stopping = reader.finished = False
         reader.frames_read = reader.frames_dropped_queue = reader.frames_read_failed = 0
@@ -611,7 +610,6 @@ def main():
     LOG.info("Done [%s]: read=%d processed=%d dropped_queue=%d written=%d -> %s",
              RUN_ID, f_read, frames_processed, f_drop, frames_written, OUT_DIR)
     return 0
-
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
