@@ -33,6 +33,7 @@ def main():
         f.flush()
 
         start = time.perf_counter()
+        next_t = start
         last_flush = start
         was_waiting = True
 
@@ -45,11 +46,15 @@ def main():
 
                 mono_ns = perf_counter_ns()
                 timestamp_ns = time_ns()
-                out = subprocess.check_output(cmd, universal_newlines=True, timeout=1.0)
+                try:
+                    out = subprocess.check_output(cmd, universal_newlines=True, timeout=1.0)
+                except Exception as e:
+                    rows.append([2, timestamp_ns, mono_ns, poll_idx, f"ERROR: {e}"])
+                    out = None
 
                 entry = []
                 matched = 0
-                for line in out.splitlines():
+                for line in (out or "").splitlines():
                     if not line:
                         continue
                     if not line[0].isspace():
@@ -66,7 +71,7 @@ def main():
                 if matched > 0 and was_waiting:
                     print(f"\n[+] Traffic detected at {elapsed:.1f}s ({matched} active socket(s)). Logging...", flush=True)
                     was_waiting = False
-                elif matched == 0 and not was_waiting:
+                elif out is not None and matched == 0 and not was_waiting:
                     print(f"\n[!] All sockets closed at {elapsed:.1f}s. Waiting for packets...", flush=True)
                     was_waiting = True
 
@@ -84,7 +89,11 @@ def main():
                     last_flush = tick
 
                 poll_idx += 1
-                sleep_time = period - (time.perf_counter() - tick)
+                next_t += period
+                now = time.perf_counter()
+                if period > 0 and next_t < now:
+                    next_t += (int((now - next_t) / period) + 1) * period
+                sleep_time = next_t - now
                 if sleep_time > 0:
                     time.sleep(sleep_time)
         except KeyboardInterrupt:
