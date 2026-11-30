@@ -1,471 +1,621 @@
+"""
+# 1. Pure NVDEC Decode Only (local MP4, zero network, zero encode) -> tests B & C
+podman run --rm --device nvidia.com/gpu=0 --network host \
+  -e RUN_ID="iso_1_nvdec_local" -e RUN_SECONDS=30 \
+  -e RTSP_URL="/app/4k_40mbps.mp4" -e DECODE_BACKEND="nvdec" \
+  -e ANONYMIZATION_MODE="PASSTHROUGH" -e ENCODE=0 -e OUT_SINK="null" \
+  -v "$(pwd)":/app:Z pod-yolo
+
+# 2. NVDEC Decode + Live RTSP Ingest (no encode) -> tests B & C with network ingest
+podman run --rm --device nvidia.com/gpu=0 --network host \
+  -e RUN_ID="iso_2_nvdec_rtsp" -e RUN_SECONDS=30 \
+  -e RTSP_URL="rtsp://localhost:8554/live/theta" -e DECODE_BACKEND="nvdec" \
+  -e ANONYMIZATION_MODE="PASSTHROUGH" -e ENCODE=0 -e OUT_SINK="null" \
+  -v "$(pwd)":/app:Z pod-yolo
+
+# 3. Decode + x264 Encode Only (no outbound RTMP) -> tests A & F encode ceiling
+podman run --rm --device nvidia.com/gpu=0 --network host \
+  -e RUN_ID="iso_3_encode_null" -e RUN_SECONDS=30 \
+  -e RTSP_URL="rtsp://localhost:8554/live/theta" -e DECODE_BACKEND="nvdec" \
+  -e ANONYMIZATION_MODE="PASSTHROUGH" -e ENCODE=1 -e OUT_SINK="null" -e OUT_BITRATE="40M" \
+  -v "$(pwd)":/app:Z pod-yolo
+
+# 4. Full End-to-End Run (YOLO / YOLO-PERSON / YUNET / RTDETR) with blur or green index box -> tests A, D, F, G, H
+podman run --rm --device nvidia.com/gpu=0 --network host \
+  -e RUN_ID="run_4k_yolo_640" -e RUN_SECONDS=60 \
+  -e RTSP_URL="rtsp://localhost:8554/live/theta" -e OUT_RTMP="rtmp://localhost:1935/live/theta_blurred" \
+  -e DECODE_BACKEND="nvdec" -e ANONYMIZATION_MODE="YOLO" -e IMGSZ=640 \
+  -e MASK_STYLE="blur" -e ENCODE=1 -e OUT_SINK="rtmp" -e OUT_BITRATE="40M" \
+  -v "$(pwd)":/app:Z pod-yolo
+"""
+
+import csv
+import json
+import logging
+import math
 import os
-import sys
-import time
-import threading
+import select
+import signal
 import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from fractions import Fraction
+from pathlib import Path
+
 import cv2
 import numpy as np
-import torch
 import psutil
+import torch
 
-# Configuration via Environment Variables
+# Core configuration via environment variables
 RTSP_IN = os.getenv("RTSP_URL", "rtsp://localhost:8554/live/theta")
 RTMP_OUT = os.getenv("OUT_RTMP", "rtmp://localhost:1935/live/theta_blurred")
-MODE = os.getenv("ANONYMIZATION_MODE", "YOLO").upper()  # YOLO, YOLO-PERSON, YUNET, RTDETR, or PASSTHROUGH
-if MODE not in {"YOLO", "YOLO-PERSON", "YUNET", "RTDETR", "PASSTHROUGH"}:
-    sys.exit(f"[-] Unknown ANONYMIZATION_MODE: {MODE}")
-
-model_path = "yolov8n-face.pt"
-
-if MODE == "YOLO":
-    model_path = "yolov8n-face.pt"
-elif MODE == "YUNET":
-    model_path = "face_detection_yunet_2023mar.onnx"
-elif MODE == "YOLO-PERSON":
-    model_path = "yolo26n.pt"
-elif MODE == "YOLO-26S":
-    model_path = "yolo26s.pt"
-elif MODE == "RTDETR":
-    # https://huggingface.co/PekingU/rtdetr_v2_r18vd/tree/main << here
-    model_path = "rtdetr_v2_r18vd"
-
-MODEL_PATH = os.getenv("MODEL", model_path)
-
-
-# 2:1 rectangle
+MODE = os.getenv("ANONYMIZATION_MODE", "YOLO").upper()
+MODEL_PATHS = {
+    "YOLO": "yolov8n-face.pt",
+    "YOLO-PERSON": "yolo26n.pt",
+    "YUNET": "face_detection_yunet_2023mar.onnx",
+    "RTDETR": "rtdetr_v2_r18vd",
+    "PASSTHROUGH": None,
+}
+MODEL_PATH = os.getenv("MODEL", MODEL_PATHS.get(MODE))
+DECODE_BACKEND = os.getenv("DECODE_BACKEND", "nvdec").lower()   # nvdec | software
+ENCODE = os.getenv("ENCODE", "1") == "1"                        # 1 = libx264, 0 = decode-only
+OUT_SINK = os.getenv("OUT_SINK", "rtmp").lower()                # rtmp | null
+MASK_STYLE = os.getenv("MASK_STYLE", "blur").lower()            # blur | box
 IMGSZ = int(os.getenv("IMGSZ", "640"))
-if IMGSZ <= 0:
-    sys.exit("[-] Model image size must be positive.")
+TARGET_BITRATE = os.getenv("OUT_BITRATE", "40M")
+CUDA_DEVICE = int(os.getenv("CUDA_DEVICE", "0"))
+CV2_THREADS = int(os.getenv("CV2_THREADS", "4"))
+RUN_SECONDS = float(os.getenv("RUN_SECONDS", "0"))
+RUN_ID = os.getenv("RUN_ID") or time.strftime("%Y%m%d_%H%M%S")
+OUT_DIR = Path(os.getenv("OUT_DIR", "/app/output")) / RUN_ID
 
-TARGET_BITRATE = os.getenv("OUT_BITRATE", "16M")
+CONF_THRESH = float(os.getenv("CONF_THRESH", "0.2"))
+PERSON_MODE = MODE in {"YOLO-PERSON", "RTDETR"}
+BOX_MARGIN = float(os.getenv("BOX_MARGIN", "0.001" if PERSON_MODE else "0.23"))
+HEAD_RATIO = float(os.getenv("HEAD_RATIO", "0.35" if PERSON_MODE else "0.0"))
+IO_TIMEOUT = 10
+FPS_WINDOW_NS = 1_000_000_000
+MIB = 1024 ** 2
 
-# Direct environment variable loading with defaults
-if MODE in ["YOLO-PERSON", "RTDETR"]:
-    CONF_THRESH = float(os.getenv("CONF_THRESH", "0.2"))
-    BOX_MARGIN  = float(os.getenv("BOX_MARGIN", "0.001"))
-    HEAD_RATIO  = float(os.getenv("HEAD_RATIO", "0.35"))
-else:
-    CONF_THRESH = float(os.getenv("CONF_THRESH", "0.2"))
-    BOX_MARGIN  = float(os.getenv("BOX_MARGIN", "0.23"))
-    HEAD_RATIO  = float(os.getenv("HEAD_RATIO", "0.0"))
+CSV_COLUMNS = (
+    "schema_version timestamp_ns mono_ns event frame_idx acq_frame_id acq_timestamp_ns acq_utc_timestamp_ns "
+    "t_frame_read_ms t_queue_wait_ms t_infer_ms t_mask_ms t_pipe_write_ms "
+    "T_app_post_acquisition_ms T_app_with_acquisition_ms app_received_fps app_processed_fps "
+    "frames_read frames_processed frames_dropped_queue frames_read_failed frames_inference_failed frames_written "
+    "ffmpeg_frames_output ffmpeg_frames_duplicated ffmpeg_frames_dropped ffmpeg_out_time_us "
+    "mode decode_backend encode out_sink mask_style imgsz source_width source_height input_width input_height "
+    "boxes_count inference_failed full_frame_masked"
+).split()
 
-os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+LOG = logging.getLogger(__name__)
 
-DEVICE = "cpu" 
-# Device verification
-if MODE == "YUNET":
-    # Check if OpenCV DNN was compiled with CUDA support
-    has_opencv_cuda = cv2.cuda.getCudaEnabledDeviceCount() > 0 if hasattr(cv2, "cuda") else False
-    if has_opencv_cuda:
-        DEVICE = "cuda"
-        print("[+] YuNet running on GPU via OpenCV CUDA DNN Backend!")
-    else:
-        DEVICE = "cpu"
-        print("[+] YuNet using OpenCV C++ CPU engine (~1-3ms ultra-fast inference).")
-elif torch.cuda.is_available():
-    DEVICE = 0  # GPU device index
-    gpu_name = torch.cuda.get_device_name(0)
-    print(f"[+] CUDA Verified! Running YOLO on GPU: {gpu_name}")
-else:
-    DEVICE = "cpu"
-    print("[!] WARNING: CUDA unavailable. Falling back to CPU!")
 
-print(
-    f"[CONFIG] Mode: {MODE} | Model: {MODEL_PATH} | ImgSz height: {IMGSZ} | "
-    f"Conf: {CONF_THRESH} | Margin: {BOX_MARGIN*100:.0f}% | HeadRatio: {HEAD_RATIO*100:.0f}%"
-)
-
-# 1. Threaded Video Capture (Synchronized with Condition to avoid duplicate frame processing)
+# 1. Single-slot latest-frame reader using zero-copy readinto().
 class FreshFrameReader:
-    def __init__(self, src):
-        self.cap = cv2.VideoCapture(
-            src,
-            cv2.CAP_FFMPEG,
-            [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000],
-        )
-        if not self.cap.isOpened():
-            sys.exit(f"[-] Error: Unable to open RTSP input at {src}")
-        ret, self.frame = self.cap.read()
-        if not ret or self.frame is None:
-            sys.exit(f"[-] Error: No initial frame received from {src}")
-            
-        self.running = True
-        self.cond = threading.Condition()  # Condition lock for main loop synchronization
-        self.new_frame = True
-        self.dropped_frames = 0
-        self.latest_decode_ms = 0.0
+    def __init__(self, cmd, width, height):
+        self.shape = (height, width, 3)
+        self.cond = threading.Condition()
+        self.frame = None
+        self.stopping = False
+        self.finished = False
+        self.error = None
+        self.frames_read = 0
+        self.frames_dropped_queue = 0
+        self.frames_read_failed = 0
+        self.received_times = deque()
 
-        # Windowed Camera Ingest FPS variables
-        self.cam_window_frames = 0 
-        self.cam_window_start = time.perf_counter()
-        self.cam_fps_window = 30.0 
-
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, start_new_session=True)
+        self.started_ns = time.perf_counter_ns()
         self.thread = threading.Thread(target=self._update, daemon=True)
         self.thread.start()
 
     def _update(self):
-        while self.running:
-            t_dec_start = time.perf_counter()
-            ret, frame = self.cap.read()
-            t_decode_ms = (time.perf_counter() - t_dec_start) * 1000.0
-            if not ret:
+        try:
+            while not self.stopping:
+                frame = np.empty(self.shape, dtype=np.uint8)
+                read_start = time.perf_counter_ns()
+                size = self.proc.stdout.readinto(frame)
+                read_end = time.perf_counter_ns()
+                utc_ns = time.time_ns()
+
+                if size != frame.nbytes:
+                    if self.stopping:
+                        break
+                    if size:
+                        raise RuntimeError(f"Partial frame from decoder ({size}/{frame.nbytes} bytes)")
+                    code = self.proc.wait(timeout=IO_TIMEOUT)
+                    if code:
+                        raise RuntimeError(f"Decoder exited with code {code}. Check ffmpeg_dec.log")
+                    break
+
                 with self.cond:
-                    self.running = False
+                    if self.stopping:
+                        break
+                    if self.frame is not None:
+                        self.frames_dropped_queue += 1
+                    self.frames_read += 1
+                    self.received_times.append(read_end)
+                    while self.received_times[0] <= read_end - FPS_WINDOW_NS:
+                        self.received_times.popleft()
+                    self.frame = (frame, self.frames_read, utc_ns, read_start, read_end, (read_end - read_start) / 1e6)
                     self.cond.notify_all()
-                break
-
-            now = time.perf_counter()
-
+        except Exception as exc:
             with self.cond:
-                if self.new_frame:
-                    self.dropped_frames += 1
-                self.frame = frame
-                self.latest_decode_ms = t_decode_ms
+                if not self.stopping:
+                    self.frames_read_failed += 1
+                    self.error = exc
+        finally:
+            with self.cond:
+                self.finished = True
+                self.cond.notify_all()
 
-                # Calculate windowed camera ingest FPS over rolling ~1 second window
-                self.cam_window_frames += 1
-                elapsed_cam = now - self.cam_window_start
-                if elapsed_cam >= 1.0:
-                    self.cam_fps_window = self.cam_window_frames / elapsed_cam
-                    self.cam_window_frames = 0
-                    self.cam_window_start = now 
-                self.new_frame = True
-                self.cond.notify_all()  # Wake up main thread waiting for fresh frame
-
-    def read_latest(self, wait_for_fresh=True):
-        """Reads the latest frame. If wait_for_fresh=True, blocks until a NEW frame arrives."""
+    def read_latest(self, deadline=None):
         with self.cond:
-            if wait_for_fresh:
-                while not self.new_frame and self.running:
-                    self.cond.wait(timeout=0.1)
-                    
-            if not self.running or self.frame is None:
-                return False, None, 0, 0.0, 0.0
-                
-            self.new_frame = False
-            dropped_delta = self.dropped_frames
-            self.dropped_frames = 0
-            return self.running, self.frame, dropped_delta, self.cam_fps_window, self.latest_decode_ms
+            while self.frame is None and not self.finished and not self.stopping:
+                if deadline is None:
+                    self.cond.wait(timeout=IO_TIMEOUT)
+                    if self.frame is None and not self.finished and not self.stopping:
+                        self.frames_read_failed += 1
+                        self.stopping = True
+                        raise TimeoutError(f"No decoded frame received for {IO_TIMEOUT}s")
+                else:
+                    rem = deadline - time.perf_counter()
+                    if rem <= 0:
+                        return None
+                    self.cond.wait(timeout=rem)
+
+            if self.stopping:
+                return None
+            if self.frame is not None:
+                item = self.frame
+                self.frame = None
+                return item
+            if self.error is not None:
+                raise RuntimeError(str(self.error)) from self.error
+            return None
+
+    def snapshot(self):
+        with self.cond:
+            now = time.perf_counter_ns()
+            while self.received_times and self.received_times[0] <= now - FPS_WINDOW_NS:
+                self.received_times.popleft()
+            return now, len(self.received_times), self.frames_read, self.frames_dropped_queue, self.frames_read_failed
+
+    def stop(self):
+        with self.cond:
+            self.stopping = True
+            self.cond.notify_all()
 
     def release(self):
-        with self.cond:
-            self.running = False
-            self.cond.notify_all()
-        self.cap.release()
+        self.stop()
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.thread.join()
+        self.proc.stdout.close()
 
 
-print(f"[*] Connecting to stream: {RTSP_IN}")
-reader = FreshFrameReader(RTSP_IN)
+# 2. Stream probing, unified preprocessing, and 2-mode masking.
+def probe_input(src, input_options):
+    out = subprocess.check_output([
+        "ffprobe", "-v", "error", *input_options, "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,r_frame_rate,avg_frame_rate,codec_name",
+        "-of", "json", src,
+    ], text=True, timeout=15)
+    streams = json.loads(out).get("streams", [])
+    if not streams:
+        raise ValueError("Input has no video stream")
+    stream = streams[0]
+    width, height = stream.get("width", 0), stream.get("height", 0)
+    if width <= 0 or height <= 0 or width % 2 or height % 2:
+        raise ValueError(f"Even positive dimensions required, got {width}x{height}")
 
-# Wait for first valid frame safely
-first_frame = None
-while first_frame is None:
-    _, first_frame, _, _, _ = reader.read_latest(wait_for_fresh=False)
-    time.sleep(0.02)
-
-height, width = first_frame.shape[:2]
-TELEMETRY_CSV = os.getenv("TELEMETRY_CSV", f"pipeline_telemetry_{width}x{height}_{IMGSZ}.csv")
-
-# SANITIZE FPS: OpenCV RTSP often returns 90000.0 (the 90kHz RTP clock rate)
-raw_fps = reader.cap.get(cv2.CAP_PROP_FPS)
-if raw_fps and 1.0 <= raw_fps <= 120.0:
-    fps = float(raw_fps)
-else:
-    fps = float(os.getenv("STREAM_FPS", "30.0"))
-
-print(f"[+] Connected! Resolution: {width}x{height} @ {fps:.1f} FPS (Raw reported: {raw_fps})")
-
-scale = IMGSZ / height
-input_w, input_h = IMGSZ * 2, IMGSZ
-
-# 2. Load Model & FFmpeg Pipe
-model = None
-if MODE in ["YOLO", "YOLO-PERSON"]:
-    from ultralytics import YOLO
-    print(f"[*] Loading YOLO model: {MODEL_PATH}")
-    model = YOLO(MODEL_PATH)
-elif MODE == "RTDETR":
-    from transformers import RTDetrImageProcessor, RTDetrV2ForObjectDetection
-    print(f"[*] Loading RT-DETR v2 model from: {MODEL_PATH} with 2:1 size ({input_w}x{input_h})")
-    
-    torch_device = f"cuda:{DEVICE}" if isinstance(DEVICE, int) else DEVICE
-    
-    # OVERRIDE DEFAULT 640x640 SQUARE WITH 2:1 RECTANGLE:
-    image_processor = RTDetrImageProcessor.from_pretrained(
-        MODEL_PATH, 
-        local_files_only=True,
-        size={"height": input_h, "width": input_w}   # <--- HERE: forces 2:1 (e.g., 640x1280)
-    )
-    
-    model = RTDetrV2ForObjectDetection.from_pretrained(
-        MODEL_PATH, 
-        local_files_only=True
-    ).to(torch_device)
-    model.eval()
-
-    # Pre-allocate target sizes for post-processing back to full 2:1 camera frame
-    rtdetr_target_sizes = torch.tensor([[height, width]], device=torch_device)
-elif MODE == "YUNET":
-    print(f"[*] Loading YuNet model: {MODEL_PATH}")
-    backend = cv2.dnn.DNN_BACKEND_CUDA if DEVICE == "cuda" else cv2.dnn.DNN_BACKEND_OPENCV
-    target = cv2.dnn.DNN_TARGET_CUDA if DEVICE == "cuda" else cv2.dnn.DNN_TARGET_CPU
-    
-    model = cv2.FaceDetectorYN.create(
-        MODEL_PATH,
-        "",
-        (input_w, input_h),
-        CONF_THRESH,
-        0.3,
-        5000,
-        backend,
-        target,
-    )
-else:
-    print("[*] PASSTHROUGH Mode: Zero-AI Baseline measurement (skipping YOLO & pixelation).")
-
-ffmpeg_cmd = [
-    "/usr/bin/ffmpeg",
-    "-y",
-    "-f",
-    "rawvideo",
-    "-pix_fmt",
-    "bgr24",
-    "-s",
-    f"{width}x{height}",
-    "-r",
-    str(int(fps)),
-    "-i",
-    "-",
-    "-c:v",
-    "libx264",
-    "-b:v",
-    TARGET_BITRATE,
-    "-maxrate",
-    TARGET_BITRATE,
-    "-bufsize",
-    TARGET_BITRATE,
-    "-preset",
-    "ultrafast",
-    "-tune",
-    "zerolatency",
-    "-pix_fmt",
-    "yuv420p",
-    "-f",
-    "flv",
-    RTMP_OUT,
-]
-pipe = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
-print(f"[+] Streaming live to: {RTMP_OUT} (Clamped @ {TARGET_BITRATE})")
+    for field in ("avg_frame_rate", "r_frame_rate"):
+        try:
+            fps = Fraction(stream.get(field, "0"))
+            if 1 <= fps <= 120:
+                return stream, fps
+        except (ValueError, ZeroDivisionError):
+            continue
+    return stream, Fraction(os.getenv("STREAM_FPS", "30"))
 
 
-# 3. Dynamic Bounding Box Adjustment (Head focus + safety margin)
-def adjust_box(box, margin=BOX_MARGIN, head_ratio=HEAD_RATIO, max_w=width, max_h=height):
+def adjust_box(box, width, height):
     x1, y1, x2, y2 = box
-    w = x2 - x1
-    h = y2 - y1
+    if not np.isfinite(box).all() or x2 <= x1 or y2 <= y1:
+        return None
+    if HEAD_RATIO > 0.0:
+        y2 = y1 + (y2 - y1) * HEAD_RATIO
+    dx, dy = (x2 - x1) * BOX_MARGIN, (y2 - y1) * BOX_MARGIN
+    x1, y1 = max(0, math.floor(x1 - dx)), max(0, math.floor(y1 - dy))
+    x2, y2 = min(width, math.ceil(x2 + dx)), min(height, math.ceil(y2 + dy))
+    return (x1, y1, x2, y2) if (x2 > x1 and y2 > y1) else None
 
-    if head_ratio > 0.0:
-        y2 = y1 + int(h * head_ratio)
-        h = y2 - y1
 
-    dx = int(w * margin)
-    dy = int(h * margin)
+def apply_mask(frame, box, idx):
+    x1, y1, x2, y2 = box
+    if MASK_STYLE == "box":
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+        cv2.putText(frame, str(idx), (x1, max(18, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2, cv2.LINE_AA)
+    else:
+        # Fastest CPU anonymization: 8x8 pixelation in-place
+        roi = frame[y1:y2, x1:x2]
+        small = cv2.resize(roi, (min(8, x2 - x1), min(8, y2 - y1)), interpolation=cv2.INTER_NEAREST)
+        roi[:] = cv2.resize(small, (x2 - x1, y2 - y1), interpolation=cv2.INTER_NEAREST)
 
-    return [
-        max(0, x1 - dx),
-        max(0, y1 - dy),
-        min(max_w, x2 + dx),
-        min(max_h, y2 + dy),
+
+def read_encoder_progress(stream, stats):
+    fields = {
+        "frame": "ffmpeg_frames_output", "dup_frames": "ffmpeg_frames_duplicated",
+        "drop_frames": "ffmpeg_frames_dropped", "out_time_us": "ffmpeg_out_time_us",
+    }
+    pending = {}
+    for line in stream:
+        key, _, val = line.decode("ascii", errors="replace").partition("=")
+        val = val.strip()
+        if key in fields and val.lstrip("-").isdigit():
+            pending[fields[key]] = int(val)
+        elif key == "progress":
+            stats.update(pending)
+            pending.clear()
+
+
+def write_frame(stream, frame):
+    data = memoryview(frame).cast("B")
+    deadline = time.perf_counter() + IO_TIMEOUT
+    while data:
+        try:
+            written = stream.write(data)
+            if written:
+                data = data[written:]
+        except BlockingIOError:
+            pass
+        if data:
+            rem = deadline - time.perf_counter()
+            if rem <= 0 or not select.select([], [stream], [], rem)[1]:
+                raise TimeoutError(f"FFmpeg encoder pipe stalled for {IO_TIMEOUT}s")
+
+
+# 3. Background 1 Hz resource sampler (decoupled from hot frame loop).
+class ResourceSampler(threading.Thread):
+    def __init__(self, decoder_proc, encoder_proc):
+        super().__init__(daemon=True)
+        self.decoder_proc = decoder_proc
+        self.encoder_proc = encoder_proc
+        self.stopped = threading.Event()
+
+    def run(self):
+        nvml = gpu_handle = None
+        try:
+            import pynvml
+            pynvml.nvmlInit()
+            nvml = pynvml
+            visible = os.getenv("CUDA_VISIBLE_DEVICES")
+            gpu_id = str(CUDA_DEVICE) if visible is None else visible.split(",")[CUDA_DEVICE].strip()
+            gpu_handle = (nvml.nvmlDeviceGetHandleByIndex(int(gpu_id)) if gpu_id.isdecimal()
+                          else nvml.nvmlDeviceGetHandleByUUID(gpu_id))
+        except Exception as exc:
+            LOG.warning("NVML GPU telemetry unavailable: %s", exc)
+
+        procs = {"python": psutil.Process()}
+        for name, child in (("ffmpeg_dec", self.decoder_proc), ("ffmpeg_enc", self.encoder_proc)):
+            if child is not None:
+                try:
+                    procs[name] = psutil.Process(child.pid)
+                except psutil.Error:
+                    pass
+
+        psutil.cpu_percent()
+        for p in procs.values():
+            try:
+                p.cpu_percent()
+            except psutil.Error:
+                pass
+
+        with (OUT_DIR / "resources.csv").open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(("mono_ns", "timestamp_ns", "metric", "value"))
+            next_t = time.perf_counter() + 1.0
+            while not self.stopped.wait(max(0.0, next_t - time.perf_counter())):
+                mono_ns, ts_ns = time.perf_counter_ns(), time.time_ns()
+                metrics = {"host.cpu_mean_pct": psutil.cpu_percent()}
+                for name, p in procs.items():
+                    try:
+                        metrics[f"{name}.cpu_pct"] = p.cpu_percent()
+                        if name == "python":
+                            metrics["python.rss_mb"] = p.memory_info().rss / MIB
+                    except psutil.Error:
+                        pass
+                if gpu_handle is not None:
+                    for m, fn in (
+                        ("gpu.util_pct", lambda: nvml.nvmlDeviceGetUtilizationRates(gpu_handle).gpu),
+                        ("gpu.decoder_pct", lambda: nvml.nvmlDeviceGetDecoderUtilization(gpu_handle)[0]),
+                        ("gpu.mem_used_mb", lambda: nvml.nvmlDeviceGetMemoryInfo(gpu_handle).used / MIB),
+                    ):
+                        try:
+                            metrics[m] = fn()
+                        except nvml.NVMLError:
+                            pass
+                writer.writerows((mono_ns, ts_ns, k, v) for k, v in metrics.items())
+                f.flush()
+                next_t += 1.0
+
+        if nvml is not None:
+            try:
+                nvml.nvmlShutdown()
+            except Exception:
+                pass
+
+
+def main():
+    if MODE not in MODEL_PATHS:
+        raise ValueError(f"Unknown ANONYMIZATION_MODE: {MODE}")
+    if DECODE_BACKEND not in {"nvdec", "software"} or OUT_SINK not in {"rtmp", "null"} or MASK_STYLE not in {"blur", "box"}:
+        raise ValueError("Invalid DECODE_BACKEND, OUT_SINK, or MASK_STYLE")
+    if not ENCODE and OUT_SINK != "null":
+        raise ValueError("ENCODE=0 requires OUT_SINK=null")
+
+    cv2.setNumThreads(CV2_THREADS)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    is_rtsp = RTSP_IN.startswith(("rtsp://", "rtsps://"))
+    input_opts = ["-rtsp_transport", "tcp", "-timeout", "5000000"] if is_rtsp else []
+
+    source, fps = probe_input(RTSP_IN, input_opts)
+    width, height = source["width"], source["height"]
+    # Always preserve native aspect ratio (fixes 2:1 stretching bug)
+    input_h = IMGSZ
+    input_w = max(1, round(width * IMGSZ / height))
+    gop = max(1, round(fps))
+
+    # Build decoder command (NVDEC cuvid or CPU software)
+    cuvid_map = {"h264": "h264_cuvid", "hevc": "hevc_cuvid"}
+    dec_input_flags = ["-c:v", cuvid_map.get(source.get("codec_name", "h264"), "h264_cuvid"), "-gpu", str(CUDA_DEVICE)] if DECODE_BACKEND == "nvdec" else []
+    decoder_cmd = [
+        "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning",
+        *input_opts, *dec_input_flags, "-i", RTSP_IN,
+        "-map", "0:v:0", "-an", "-fps_mode", "passthrough", "-s", f"{width}x{height}",
+        "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1",
     ]
 
+    # Build encoder command (only used when ENCODE=1)
+    output_pts = "settb=1/1000,setpts='if(eq(N,0),0,max(PREV_OUTPTS+1,(RTCTIME-RTCSTART)/1000))'"
+    encoder_cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin", "-nostats", "-y",
+        "-progress", "pipe:1", "-stats_period", "0.5",
+        "-probesize", "32", "-analyzeduration", "1", "-f", "rawvideo", "-pixel_format", "bgr24",
+        "-video_size", f"{width}x{height}", "-framerate", str(fps), "-i", "pipe:0",
+        "-vf", output_pts, "-fps_mode", "vfr", "-enc_time_base", "1:1000",
+        "-c:v", "libx264", "-b:v", TARGET_BITRATE, "-maxrate", TARGET_BITRATE, "-bufsize", TARGET_BITRATE,
+        "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-g", str(gop),
+        "-force_key_frames", "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+1))",
+        "-flush_packets", "1",
+    ]
+    if OUT_SINK == "rtmp":
+        encoder_cmd += ["-flvflags", "no_duration_filesize", "-rw_timeout", "5000000", "-f", "flv", RTMP_OUT]
+    else:
+        encoder_cmd += ["-f", "null", "-"]
 
-# 4. Ultra-Fast ROI Pixelation
-def apply_pixelate(frame, box):
-    x1, y1, x2, y2 = box
-    h, w = frame.shape[:2]
-    x1, y1 = max(0, x1), max(0, y1)
-    x2, y2 = min(w, x2), min(h, y2)
-    if x2 > x1 and y2 > y1:
-        roi = frame[y1:y2, x1:x2]
-        small = cv2.resize(roi, (8, 8), interpolation=cv2.INTER_NEAREST)
-        frame[y1:y2, x1:x2] = cv2.resize(
-            small, (x2 - x1, y2 - y1), interpolation=cv2.INTER_NEAREST
-        )
-    return frame
-
-
-# 5. Telemetry Header Setup
-telemetry_buffer = []
-csv_header = (
-    "timestamp,frame_idx,mode,imgsz,t_decode_ms,t_infer_ms,t_blur_ms,"
-    "t_encode_ms,t_total_ms,fps,cam_fps,boxes_count,dropped_frames,vram_mb,cpu_pct,ram_mb\n"
-)
-with open(TELEMETRY_CSV, "w", encoding="utf-8") as f:
-    f.write(csv_header)
-
-print(f"[+] Stage telemetry logging enabled -> {TELEMETRY_CSV}")
-
-# 6. Processing Loop
-frame_count = 0
-last_boxes = []
-process = psutil.Process()
-process.cpu_percent(interval=None)  # Initialize baseline CPU percentage timer
-
-# Windowed Throughput Variables (Main Pipeline)
-WINDOW_SIZE = 30  # Compute rolling throughput every 30 frames
-window_start_time = time.perf_counter()
-window_frame_counter = 0
-pipeline_fps_window = float(fps) 
-
-try:
-    while True:
-
-        # Step A: Capture & Decode (wait until a fresh unique frame arrives)
-        success, frame, dropped, cam_fps, t_decode_ms = reader.read_latest(wait_for_fresh=True)
-        if not success or frame is None:
-            print("[-] Stream ended. Exiting...")
-            break
-
-        loop_start = time.perf_counter()
-
-        work_frame = frame.copy()
-
-        # Step B: Run inference on each processed frame
-        t_infer_ms = 0.0
-        if MODE in ["YOLO", "YOLO-PERSON"]:
-            if DEVICE != "cpu":
-                torch.cuda.synchronize()
-            t1 = time.perf_counter()
-
-            results = model.predict(
-                work_frame,
-                imgsz=(input_h, input_w),
-                conf=CONF_THRESH,
-                classes=[0],
-                device=DEVICE,
-                verbose=False,
-            )
-
-            if DEVICE != "cpu":
-                torch.cuda.synchronize()
-            t_infer_ms = (time.perf_counter() - t1) * 1000.0
-
-            last_boxes = []
-            if len(results) > 0 and results[0].boxes is not None:
-                raw_boxes = results[0].boxes.xyxy.cpu().numpy().astype(int)
-                last_boxes = [adjust_box(b) for b in raw_boxes]
-
-        elif MODE == "RTDETR":
-            if DEVICE != "cpu":
-                torch.cuda.synchronize()
-            t1 = time.perf_counter()
-            # OpenCV is BGR; transformers processor expects RGB
-            rgb_frame = cv2.cvtColor(work_frame, cv2.COLOR_BGR2RGB)
-            inputs = image_processor(images=rgb_frame, return_tensors="pt").to(torch_device)
-            with torch.no_grad():
-                outputs = model(**inputs)
-            results = image_processor.post_process_object_detection(
-                outputs, 
-                target_sizes=rtdetr_target_sizes, 
-                threshold=CONF_THRESH
-            )[0]
-            if DEVICE != "cpu":
-                torch.cuda.synchronize()
-            t_infer_ms = (time.perf_counter() - t1) * 1000.0
-            last_boxes = []
-            # COCO Class 0 = "person"
-            for label_id, box in zip(results["labels"], results["boxes"]):
-                if label_id.item() == 0:
-                    raw_box = [int(v) for v in box.tolist()]
-                    last_boxes.append(adjust_box(raw_box))
-        elif MODE == "YUNET":
-            t1 = time.perf_counter()
-            detector_frame = cv2.resize(work_frame, (input_w, input_h))
-            # detector_frame = cv2.resize(work_frame, (input_w, input_h)) if scale < 1.0 else work_frame
-            
-            _, faces = model.detect(detector_frame)
-            t_infer_ms = (time.perf_counter() - t1) * 1000.0
-
-            last_boxes = []
-            if faces is not None:
-                scale_x = width / input_w
-                scale_y = height / input_h
-                for face in faces:
-                    x, y, w, h = face[:4]
-                    box = [
-                        int(x * scale_x),
-                        int(y * scale_y),
-                        int((x + w) * scale_x),
-                        int((y + h) * scale_y),
-                    ]
-                    last_boxes.append(adjust_box(box))
-
-        # Step C: Apply pixelation using adjusted face bounding boxes
-        t2 = time.perf_counter()
-        if MODE in {"YOLO", "YUNET", "YOLO-PERSON", "RTDETR"}:
-            for box in last_boxes:
-                work_frame = apply_pixelate(work_frame, box)
-        t_blur_ms = (time.perf_counter() - t2) * 1000.0
-
-        # Step D: Pipe out to FFmpeg
-        t3 = time.perf_counter()
-        try:
-            pipe.stdin.write(work_frame.tobytes())
-        except (BrokenPipeError, IOError):
-            print("[-] FFmpeg pipe broken. MediaMTX disconnected.")
-            break
-        t_encode_ms = (time.perf_counter() - t3) * 1000.0
-
-        loop_end = time.perf_counter()
-        t_total_ms = (loop_end - loop_start) * 1000.0
-
-        # Smooth processing FPS calculated directly from total loop duration
-        compute_capacity_fps = 1000.0 / t_total_ms if t_total_ms > 0 else fps
-
-        # TWEAK 2: Windowed Wall-Clock Throughput FPS (Sustained real-world pipeline throughput)
-        window_frame_counter += 1
-        elapsed_window = loop_end - window_start_time
-        if window_frame_counter >= WINDOW_SIZE:
-            pipeline_fps_window = window_frame_counter / elapsed_window if elapsed_window > 0 else fps
-            window_frame_counter = 0
-            window_start_time = loop_end 
-
-        # Accurate reserved VRAM tracking
-        vram_mb = torch.cuda.memory_reserved(0) / (1024 * 1024) if torch.cuda.is_available() else 0.0
-        cpu_pct = process.cpu_percent()
-        ram_mb = process.memory_info().rss / (1024 * 1024)
-
-        ts = time.strftime("%Y-%m-%d %H:%M:%S")
-        telemetry_buffer.append(
-            f"{ts},{frame_count},{MODE},{IMGSZ},{t_decode_ms:.2f},{t_infer_ms:.2f},{t_blur_ms:.2f},"
-            f"{t_encode_ms:.2f},{t_total_ms:.2f},{pipeline_fps_window:.1f},{cam_fps:.1f},{len(last_boxes)},"
-            f"{dropped},{vram_mb:.1f},{cpu_pct:.1f},{ram_mb:.1f}\n"
+    # Load model BEFORE starting the live stream reader so Frame 1 is never stale
+    use_cuda = torch.cuda.is_available() and MODE in {"YOLO", "YOLO-PERSON", "RTDETR"}
+    device = f"cuda:{CUDA_DEVICE}" if use_cuda else "cpu"
+    if MODE in {"YOLO", "YOLO-PERSON"}:
+        from ultralytics import YOLO
+        model = YOLO(MODEL_PATH)
+        stride = int(max(model.model.stride)) if hasattr(model.model, "stride") else 32
+        yolo_size = (input_h + (-input_h % stride), input_w + (-input_w % stride))
+    elif MODE == "RTDETR":
+        from transformers import RTDetrImageProcessor, RTDetrV2ForObjectDetection
+        processor = RTDetrImageProcessor.from_pretrained(MODEL_PATH, local_files_only=True)
+        model = RTDetrV2ForObjectDetection.from_pretrained(MODEL_PATH, local_files_only=True).to(device).eval()
+        person_id = model.config.label2id["person"]
+        stride = max(model.config.feat_strides)
+        tensor_w = (input_w + stride - 1) // stride * stride
+        tensor_h = (input_h + stride - 1) // stride * stride
+        target_sizes = torch.tensor([[tensor_h, tensor_w]], device=device)
+    elif MODE == "YUNET":
+        model = cv2.FaceDetectorYN.create(
+            MODEL_PATH, "", (input_w, input_h), CONF_THRESH, 0.3, 5000,
+            cv2.dnn.DNN_BACKEND_OPENCV, cv2.dnn.DNN_TARGET_CPU,
         )
 
-        frame_count += 1
+    def detect_boxes(frame):
+        if MODE == "PASSTHROUGH":
+            return []
+        if MODE in {"YOLO", "YOLO-PERSON"}:
+            res = model.predict(frame, imgsz=yolo_size, conf=CONF_THRESH, classes=[0], device=device, verbose=False)
+            return res[0].boxes.xyxy.cpu().tolist() if (res and res[0].boxes is not None) else []
 
-        if frame_count % 30 == 0:
-            with open(TELEMETRY_CSV, "a", encoding="utf-8") as f:
-                f.writelines(telemetry_buffer)
-            telemetry_buffer.clear()
+        resized = cv2.resize(frame, (input_w, input_h))
+        sx, sy = width / input_w, height / input_h
+        if MODE == "YUNET":
+            _, faces = model.detect(resized)
+            if faces is None:
+                return []
+            return [(x * sx, y * sy, (x + w) * sx, (y + h) * sy) for x, y, w, h in faces[:, :4]]
 
-        if frame_count % 90 == 0:
-            print(
-                f"[{MODE} #{frame_count}] | Decode: {t_decode_ms:.1f}ms | Total: {t_total_ms:.1f}ms "
-                f"(Infer: {t_infer_ms:.1f}ms | Blur: {t_blur_ms:.1f}ms | Enc: {t_encode_ms:.1f}ms) | "
-                f"Throughput FPS: {pipeline_fps_window:.1f} (Compute Cap: {compute_capacity_fps:.1f}) | "
-                f"Camera FPS: {cam_fps:.1f} | Dropped: {dropped} | VRAM: {vram_mb:.1f}MB | "
-                f"frame #{frame_count} has {len(last_boxes)}"
-            )
+        # Unified fast resize + GPU normalize for RT-DETRv2 (avoids slow CPU PIL resize)
+        padded = cv2.copyMakeBorder(resized, 0, tensor_h - input_h, 0, tensor_w - input_w, cv2.BORDER_CONSTANT)
+        rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+        tensor = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1)[None])).to(device).float().div_(255.0)
+        with torch.inference_mode():
+            outputs = model(pixel_values=tensor)
+            res = processor.post_process_object_detection(outputs, target_sizes=target_sizes, threshold=CONF_THRESH)[0]
+        boxes = res["boxes"][res["labels"] == person_id].cpu().tolist()
+        return [(max(0, x1) * sx, max(0, y1) * sy, min(input_w, x2) * sx, min(input_h, y2) * sy) for x1, y1, x2, y2 in boxes]
 
-except KeyboardInterrupt:
-    print("[*] Stopping on user interrupt...")
-finally:
-    if telemetry_buffer:
-        with open(TELEMETRY_CSV, "a", encoding="utf-8") as f:
-            f.writelines(telemetry_buffer)
-    reader.release()
-    if pipe and pipe.stdin:
-        pipe.stdin.close()
-        pipe.wait()
-    print("[+] Clean shutdown complete.")
+    if MODE != "PASSTHROUGH":
+        dummy = np.zeros((height, width, 3), dtype=np.uint8)
+        for _ in range(10):
+            detect_boxes(dummy)
+        if use_cuda:
+            torch.cuda.synchronize(device)
+
+    manifest = {
+        "run_id": RUN_ID, "mode": MODE, "model": MODEL_PATH, "decode_backend": DECODE_BACKEND,
+        "encode": ENCODE, "out_sink": OUT_SINK, "mask_style": MASK_STYLE, "imgsz": IMGSZ,
+        "stream": {"width": width, "height": height, "fps": float(fps), "codec": source.get("codec_name")},
+        "model_input": {"width": input_w, "height": input_h},
+        "versions": {"pytorch": torch.__version__, "cuda": torch.version.cuda, "opencv": cv2.__version__},
+    }
+    (OUT_DIR / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    LOG.info("[%s] %dx%d @ %.2f FPS | decode=%s encode=%s sink=%s mode=%s (%dx%d) mask=%s",
+             RUN_ID, width, height, float(fps), DECODE_BACKEND, int(ENCODE), OUT_SINK, MODE, input_w, input_h, MASK_STYLE)
+
+    reader = pipe = progress_thread = sampler = None
+    encoder_stats = {}
+    frames_processed = frames_written = frames_infer_failed = 0
+    processed_times = deque()
+    stop_requested = False
+
+    def handle_sig(_s, _f):
+        nonlocal stop_requested
+        stop_requested = True
+        if reader:
+            reader.stop()
+
+    signal.signal(signal.SIGINT, handle_sig)
+    signal.signal(signal.SIGTERM, handle_sig)
+
+    dec_log = (OUT_DIR / "ffmpeg_dec.log").open("wb")
+    enc_log = (OUT_DIR / "ffmpeg_enc.log").open("wb")
+    try:
+        reader = FreshFrameReader(decoder_cmd, width, height)
+        # Swap decoder stderr to file via Popen redirection
+        reader.release()
+        reader.proc = subprocess.Popen(decoder_cmd, stdout=subprocess.PIPE, stderr=dec_log, start_new_session=True)
+        reader.stopping = reader.finished = False
+        reader.frames_read = reader.frames_dropped_queue = reader.frames_read_failed = 0
+        reader.received_times.clear()
+        reader.started_ns = time.perf_counter_ns()
+        reader.thread = threading.Thread(target=reader._update, daemon=True)
+        reader.thread.start()
+
+        if ENCODE:
+            pipe = subprocess.Popen(encoder_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=enc_log,
+                                    bufsize=0, start_new_session=True)
+            os.set_blocking(pipe.stdin.fileno(), False)
+            progress_thread = threading.Thread(target=read_encoder_progress, args=(pipe.stdout, encoder_stats), daemon=True)
+            progress_thread.start()
+
+        sampler = ResourceSampler(reader.proc, pipe)
+        sampler.start()
+
+        started_sec = time.perf_counter()
+        deadline = started_sec + RUN_SECONDS if RUN_SECONDS > 0 else None
+        frame_idx = 0
+
+        with (OUT_DIR / "telemetry.csv").open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, CSV_COLUMNS)
+            writer.writeheader()
+
+            while not stop_requested:
+                captured = reader.read_latest(deadline)
+                if captured is None:
+                    break
+                frame, acq_id, acq_utc_ns, read_start_ns, read_end_ns, read_ms = captured
+                frame_idx += 1
+                dequeue_ns = time.perf_counter_ns()
+
+                infer_failed = False
+                boxes = []
+                if MODE != "PASSTHROUGH":
+                    try:
+                        boxes = detect_boxes(frame)
+                        if use_cuda:
+                            torch.cuda.synchronize(device)
+                    except Exception:
+                        infer_failed = True
+                        frames_infer_failed += 1
+                        LOG.exception("Inference failed on frame %d", acq_id)
+                infer_end_ns = time.perf_counter_ns()
+
+                valid_boxes = []
+                if infer_failed:
+                    frame.fill(0)
+                else:
+                    for raw_b in boxes:
+                        b = adjust_box(raw_b, width, height)
+                        if b is not None:
+                            apply_mask(frame, b, len(valid_boxes))
+                            valid_boxes.append(b)
+                mask_end_ns = time.perf_counter_ns()
+                frames_processed += 1
+                processed_times.append(mask_end_ns)
+
+                if ENCODE:
+                    write_frame(pipe.stdin, frame)
+                    frames_written += 1
+                done_ns = time.perf_counter_ns()
+
+                now, recv_cnt, f_read, f_drop, f_fail = reader.snapshot()
+                while processed_times and processed_times[0] <= now - FPS_WINDOW_NS:
+                    processed_times.popleft()
+                win_s = min(FPS_WINDOW_NS, now - reader.started_ns) / 1e9
+
+                writer.writerow({
+                    "schema_version": 2, "timestamp_ns": time.time_ns(), "mono_ns": now, "event": "frame",
+                    "frame_idx": frame_idx, "acq_frame_id": acq_id, "acq_timestamp_ns": read_end_ns,
+                    "acq_utc_timestamp_ns": acq_utc_ns,
+                    "t_frame_read_ms": round(read_ms, 3),
+                    "t_queue_wait_ms": round((dequeue_ns - read_end_ns) / 1e6, 3),
+                    "t_infer_ms": round((infer_end_ns - dequeue_ns) / 1e6, 3) if MODE != "PASSTHROUGH" else 0.0,
+                    "t_mask_ms": round((mask_end_ns - infer_end_ns) / 1e6, 3),
+                    "t_pipe_write_ms": round((done_ns - mask_end_ns) / 1e6, 3) if ENCODE else 0.0,
+                    "T_app_post_acquisition_ms": round((done_ns - read_end_ns) / 1e6, 3),
+                    "T_app_with_acquisition_ms": round((done_ns - read_start_ns) / 1e6, 3),
+                    "app_received_fps": round(recv_cnt / win_s, 2) if win_s > 0 else 0.0,
+                    "app_processed_fps": round(len(processed_times) / win_s, 2) if win_s > 0 else 0.0,
+                    "frames_read": f_read, "frames_processed": frames_processed, "frames_dropped_queue": f_drop,
+                    "frames_read_failed": f_fail, "frames_inference_failed": frames_infer_failed,
+                    "frames_written": frames_written, **encoder_stats,
+                    "mode": MODE, "decode_backend": DECODE_BACKEND, "encode": int(ENCODE), "out_sink": OUT_SINK,
+                    "mask_style": MASK_STYLE, "imgsz": IMGSZ, "source_width": width, "source_height": height,
+                    "input_width": input_w, "input_height": input_h,
+                    "boxes_count": 0 if infer_failed else len(valid_boxes),
+                    "inference_failed": int(infer_failed), "full_frame_masked": int(infer_failed),
+                })
+                if frame_idx % 30 == 0:
+                    f.flush()
+                if deadline is not None and time.perf_counter() >= deadline:
+                    break
+    finally:
+        if sampler:
+            sampler.stopped.set()
+            sampler.join()
+        if reader:
+            reader.release()
+        if pipe:
+            try:
+                pipe.stdin.close()
+            except OSError:
+                pass
+            try:
+                pipe.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pipe.kill()
+                pipe.wait()
+            if progress_thread:
+                progress_thread.join()
+            pipe.stdout.close()
+        dec_log.close()
+        enc_log.close()
+
+    LOG.info("Done [%s]: read=%d processed=%d dropped_queue=%d written=%d -> %s",
+             RUN_ID, f_read, frames_processed, f_drop, frames_written, OUT_DIR)
+    return 0
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
