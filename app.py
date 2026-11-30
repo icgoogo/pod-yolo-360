@@ -57,7 +57,6 @@ CSV_COLUMNS = (
 MIB = 1024 ** 2
 LOG = logging.getLogger(__name__)
 
-
 # 1. Threaded video capture with a single latest-frame slot.
 class FreshFrameReader:
     def __init__(self, src, ffmpeg_stderr):
