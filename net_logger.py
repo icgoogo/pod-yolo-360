@@ -1,6 +1,7 @@
 import argparse
 import csv
 import subprocess
+import sys
 import time
 
 perf_counter_ns = getattr(time, "perf_counter_ns", lambda: int(time.perf_counter() * 1e9))
@@ -21,7 +22,10 @@ def main():
 
     period = 1.0 / args.hz
     poll_idx = 0
+    total_rows = 0
     rows = []
+
+    print(f"[*] Listening on ports {ports} at {args.hz} Hz -> {args.out_csv} (waiting for packets...)", flush=True)
 
     with open(args.out_csv, "w", newline="") as f:
         writer = csv.writer(f)
@@ -30,11 +34,13 @@ def main():
 
         start = time.perf_counter()
         last_flush = start
+        was_waiting = True
 
         try:
             while True:
                 tick = time.perf_counter()
-                if args.duration is not None and (tick - start) >= args.duration:
+                elapsed = tick - start
+                if args.duration is not None and elapsed >= args.duration:
                     break
 
                 mono_ns = perf_counter_ns()
@@ -42,22 +48,39 @@ def main():
                 out = subprocess.check_output(cmd, universal_newlines=True, timeout=1.0)
 
                 entry = []
+                matched = 0
                 for line in out.splitlines():
                     if not line:
                         continue
                     if not line[0].isspace():
                         if entry:
                             rows.append([2, timestamp_ns, mono_ns, poll_idx, " | ".join(entry)])
+                            matched += 1
                         entry = [line]
                     elif entry:
                         entry.append(line.strip())
                 if entry:
                     rows.append([2, timestamp_ns, mono_ns, poll_idx, " | ".join(entry)])
+                    matched += 1
 
-                if (tick - last_flush) >= 1.0 and rows:
-                    writer.writerows(rows)
-                    f.flush()
-                    rows.clear()
+                if matched > 0 and was_waiting:
+                    print(f"\n[+] Traffic detected at {elapsed:.1f}s ({matched} active socket(s)). Logging...", flush=True)
+                    was_waiting = False
+                elif matched == 0 and not was_waiting:
+                    print(f"\n[!] All sockets closed at {elapsed:.1f}s. Waiting for packets...", flush=True)
+                    was_waiting = True
+
+                if (tick - last_flush) >= 1.0:
+                    if rows:
+                        writer.writerows(rows)
+                        f.flush()
+                        total_rows += len(rows)
+                        rows.clear()
+                    if was_waiting:
+                        sys.stdout.write(f"\r[.] Waiting for packets on ports {ports}... ({elapsed:.0f}s elapsed)")
+                    else:
+                        sys.stdout.write(f"\r[+] Capturing: {total_rows} rows logged ({elapsed:.0f}s elapsed)   ")
+                    sys.stdout.flush()
                     last_flush = tick
 
                 poll_idx += 1
@@ -70,6 +93,8 @@ def main():
             if rows:
                 writer.writerows(rows)
                 f.flush()
+                total_rows += len(rows)
+            print(f"\n[+] Stopped. Total rows saved: {total_rows} -> {args.out_csv}", flush=True)
 
 
 if __name__ == "__main__":
