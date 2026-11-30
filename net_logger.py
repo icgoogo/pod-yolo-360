@@ -3,6 +3,9 @@ import csv
 import subprocess
 import time
 
+perf_counter_ns = getattr(time, "perf_counter_ns", lambda: int(time.perf_counter() * 1e9))
+time_ns = getattr(time, "time_ns", lambda: int(time.time() * 1e9))
+
 
 def main():
     parser = argparse.ArgumentParser(description="Capture raw Linux ss socket telemetry.")
@@ -34,8 +37,8 @@ def main():
                 if args.duration is not None and (tick - start) >= args.duration:
                     break
 
-                mono_ns = time.perf_counter_ns()
-                timestamp_ns = time.time_ns()
+                mono_ns = perf_counter_ns()
+                timestamp_ns = time_ns()
                 out = subprocess.check_output(cmd, text=True, timeout=1.0)
 
                 entry = []
