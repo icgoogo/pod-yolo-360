@@ -39,7 +39,7 @@ def main():
 
                 mono_ns = perf_counter_ns()
                 timestamp_ns = time_ns()
-                out = subprocess.check_output(cmd, text=True, timeout=1.0)
+                out = subprocess.check_output(cmd, universal_newlines=True, timeout=1.0)
 
                 entry = []
                 for line in out.splitlines():
