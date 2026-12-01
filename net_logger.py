@@ -13,7 +13,7 @@ time_ns = getattr(time, "time_ns", lambda: int(time.time() * 1e9))
 
 def main():
     parser = argparse.ArgumentParser(description="Capture raw Linux ss socket telemetry.")
-    parser.add_argument("--out-csv", default="net_raw.csv")
+    parser.add_argument("--out-csv", default=f"net_raw_{time.strftime('%Y%m%d_%H%M%S')}.csv")
     parser.add_argument("--hz", type=float, default=10.0)
     parser.add_argument("--ports", default="1935,8554")
     parser.add_argument("--duration", type=float, default=None)
