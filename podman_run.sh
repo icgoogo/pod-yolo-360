@@ -31,5 +31,5 @@ podman run --rm \
     -e OUT_BITRATE="$bitrate" \
     -e CV2_THREADS="$cv_thread" \
     -v "$(pwd)":/app:Z \
-    -v "$HOME":/work:ro
+    -v "$HOME":/work:ro \
     pod-yolo
