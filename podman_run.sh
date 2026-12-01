@@ -13,7 +13,7 @@ cv_thread="${10:-${CV_THREAD:-4}}"
 dur="${11:-${RUN_SECONDS:-0}}"
 
 echo "============================================================"
-echo "[RUN] $run_id  | dec=$dec | mode=$mode | imgsz=$imgsz | enc=$enc | sink=$sink" | duration=$dur"
+echo "[RUN] $run_id  | dec=$dec | mode=$mode | imgsz=$imgsz | enc=$enc | sink=$sink | duration=$dur"
 echo "============================================================"
 mkdir -p "output/${run_id}"
 
