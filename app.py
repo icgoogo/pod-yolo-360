@@ -1,34 +1,3 @@
-"""
-# 1. Pure NVDEC Decode Only (local MP4, zero network, zero encode) -> tests B & C
-podman run --rm --device nvidia.com/gpu=0 --network host \
-  -e RUN_ID="iso_1_nvdec_local" -e RUN_SECONDS=30 \
-  -e RTSP_URL="/app/4k_40mbps.mp4" -e DECODE_BACKEND="nvdec" \
-  -e ANONYMIZATION_MODE="PASSTHROUGH" -e ENCODE=0 -e OUT_SINK="null" \
-  -v "$(pwd)":/app:Z pod-yolo
-
-# 2. NVDEC Decode + Live RTSP Ingest (no encode) -> tests B & C with network ingest
-podman run --rm --device nvidia.com/gpu=0 --network host \
-  -e RUN_ID="iso_2_nvdec_rtsp" -e RUN_SECONDS=30 \
-  -e RTSP_URL="rtsp://localhost:8554/live/theta" -e DECODE_BACKEND="nvdec" \
-  -e ANONYMIZATION_MODE="PASSTHROUGH" -e ENCODE=0 -e OUT_SINK="null" \
-  -v "$(pwd)":/app:Z pod-yolo
-
-# 3. Decode + x264 Encode Only (no outbound RTMP) -> tests A & F encode ceiling
-podman run --rm --device nvidia.com/gpu=0 --network host \
-  -e RUN_ID="iso_3_encode_null" -e RUN_SECONDS=30 \
-  -e RTSP_URL="rtsp://localhost:8554/live/theta" -e DECODE_BACKEND="nvdec" \
-  -e ANONYMIZATION_MODE="PASSTHROUGH" -e ENCODE=1 -e OUT_SINK="null" -e OUT_BITRATE="40M" \
-  -v "$(pwd)":/app:Z pod-yolo
-
-# 4. Full End-to-End Run (YOLO / YOLO-PERSON / YUNET / RTDETR) with blur or green index box -> tests A, D, F, G, H
-podman run --rm --device nvidia.com/gpu=0 --network host \
-  -e RUN_ID="run_4k_yolo_640" -e RUN_SECONDS=60 \
-  -e RTSP_URL="rtsp://localhost:8554/live/theta" -e OUT_RTMP="rtmp://localhost:1935/live/theta_blurred" \
-  -e DECODE_BACKEND="nvdec" -e ANONYMIZATION_MODE="YOLO" -e IMGSZ=640 \
-  -e MASK_STYLE="blur" -e ENCODE=1 -e OUT_SINK="rtmp" -e OUT_BITRATE="40M" \
-  -v "$(pwd)":/app:Z pod-yolo
-"""
-
 import csv
 import json
 import logging
