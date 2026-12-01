@@ -208,7 +208,6 @@ def adjust_box(box, width, height):
     x2, y2 = min(width, math.ceil(x2 + dx)), min(height, math.ceil(y2 + dy))
     return (x1, y1, x2, y2) if (x2 > x1 and y2 > y1) else None
 
-
 def apply_mask(frame, box, idx):
     x1, y1, x2, y2 = box
     if MASK_STYLE == "box":
@@ -427,13 +426,26 @@ def main():
         if use_cuda:
             torch.cuda.synchronize(device)
 
+    logical_cpus = os.cpu_count() or 1
+    affinity_cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else logical_cpus
+    cgroup_cpus = None
+    for cg_path in ("/sys/fs/cgroup/cpu.max", "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"):
+        p = Path(cg_path)
+        if p.exists():
+            txt = p.read_text().strip().split()
+            if len(txt) == 2 and txt[0].isdigit() and int(txt[1]) > 0:
+                cgroup_cpus = round(int(txt[0]) / int(txt[1]), 2)
+                break
+            
     manifest = {
         "run_id": RUN_ID, "mode": MODE, "model": MODEL_PATH, "decode_backend": DECODE_BACKEND,
         "encode": ENCODE, "out_sink": OUT_SINK, "mask_style": MASK_STYLE, "imgsz": IMGSZ,
         "stream": {"width": width, "height": height, "fps": float(fps), "codec": source.get("codec_name")},
         "model_input": {"width": input_w, "height": input_h},
+        "cpu_topology": {"logical": logical_cpus, "affinity": affinity_cpus, "cgroup_quota": cgroup_cpus},
         "versions": {"pytorch": torch.__version__, "cuda": torch.version.cuda, "opencv": cv2.__version__},
     }
+    
     (OUT_DIR / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     LOG.info("[%s] %dx%d @ %.2f FPS | decode=%s encode=%s sink=%s mode=%s (%dx%d) mask=%s",
              RUN_ID, width, height, float(fps), DECODE_BACKEND, int(ENCODE), OUT_SINK, MODE, input_w, input_h, MASK_STYLE)
@@ -458,13 +470,6 @@ def main():
     f_read = f_drop = f_fail = 0
     try:
         reader = FreshFrameReader(decoder_cmd, width, height, dec_log)
-        reader.proc = subprocess.Popen(decoder_cmd, stdout=subprocess.PIPE, stderr=dec_log, start_new_session=True)
-        reader.stopping = reader.finished = False
-        reader.frames_read = reader.frames_dropped_queue = reader.frames_read_failed = 0
-        reader.received_times.clear()
-        reader.started_ns = time.perf_counter_ns()
-        reader.thread = threading.Thread(target=reader._update, daemon=True)
-        reader.thread.start()
 
         if ENCODE:
             pipe = subprocess.Popen(encoder_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=enc_log,
@@ -573,11 +578,33 @@ def main():
             if progress_thread:
                 progress_thread.join()
             pipe.stdout.close()
+            
         dec_log.close()
         enc_log.close()
+        
+    final_read = reader.frames_read if reader else f_read
+    final_drop = reader.frames_dropped_queue if reader else f_drop
+    final_fail = reader.frames_read_failed if reader else f_fail
+
+    summary = {
+        "run_id": RUN_ID,
+        "encoder_exit_code": pipe.returncode if pipe is not None else None,
+        "frames_read": final_read,
+        "frames_processed": frames_processed,
+        "frames_dropped_queue": final_drop,
+        "frames_read_failed": final_fail,
+        "frames_inference_failed": frames_infer_failed,
+        "frames_written": frames_written,
+        "pytorch_max_allocated_mb": round(torch.cuda.max_memory_allocated(device) / MIB, 2) if use_cuda else 0.0,
+        **encoder_stats,
+    }
+    (OUT_DIR / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+    if pipe is not None and pipe.returncode != 0:
+        raise RuntimeError(f"FFmpeg encoder exited with non-zero code {pipe.returncode}. Check {OUT_DIR / 'ffmpeg_enc.log'}")
 
     LOG.info("Done [%s]: read=%d processed=%d dropped_queue=%d written=%d -> %s",
-             RUN_ID, f_read, frames_processed, f_drop, frames_written, OUT_DIR)
+             RUN_ID, final_read, frames_processed, final_drop, frames_written, OUT_DIR)
     return 0
 
 if __name__ == "__main__":
