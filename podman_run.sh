@@ -10,9 +10,10 @@ enc="${7:-${ENC:-1}}"
 sink="${8:-${SINK:-rtmp}}"
 bitrate="${9:-${BITRATE:-40M}}"
 cv_thread="${10:-${CV_THREAD:-4}}"
+dur="${11:-${RUN_SECONDS:-0}}"
 
 echo "============================================================"
-echo "[RUN] $run_id  | dec=$dec | mode=$mode | imgsz=$imgsz | enc=$enc | sink=$sink"
+echo "[RUN] $run_id  | dec=$dec | mode=$mode | imgsz=$imgsz | enc=$enc | sink=$sink" | duration=$dur"
 echo "============================================================"
 mkdir -p "output/${run_id}"
 
@@ -30,6 +31,7 @@ podman run --rm \
     -e OUT_SINK="$sink" \
     -e OUT_BITRATE="$bitrate" \
     -e CV2_THREADS="$cv_thread" \
+    -e RUN_SECONDS="$dur" \
     -v "$(pwd)":/app:Z \
     -v "$(pwd)/output":/app/output:Z \
     -v "$HOME/work":/work:ro \
