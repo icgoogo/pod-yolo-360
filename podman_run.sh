@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+
+run_id="${1:-4k_$(date +%Y%m%d_%H%M%S)}"
+src="${2:-rtsp://localhost:8554/live/theta}"
+dec="${3:-nvdec}"
+mode="${4:-PASSTHROUGH}"
+imgsz="${5:-640}"
+mask_style="${6:-box}"
+enc="${7:-1}"
+sink="${8:-rtmp}"
+bitrate="${9:-40M}"
+cv_thread="${10:-4}"
+
+echo "============================================================"
+echo "[RUN] $run_id | ${dur}s | dec=$dec | mode=$mode | imgsz=$imgsz | enc=$enc | sink=$sink"
+echo "============================================================"
+mkdir -p "output/${run_id}"
+
+podman run --rm \
+    --device nvidia.com/gpu=0 \
+    --network host \
+    -e RUN_ID="$run_id" \
+    -e RTSP_URL="$src" \
+    -e OUT_RTMP="rtmp://localhost:1935/live/theta_blurred" \
+    -e DECODE_BACKEND="$dec" \
+    -e ANONYMIZATION_MODE="$mode" \
+    -e IMGSZ="$imgsz" \
+    -e MASK_STYLE="$mask_style" \
+    -e ENCODE="$enc" \
+    -e OUT_SINK="$sink" \
+    -e OUT_BITRATE="$bitrate" \
+    -e CV2_THREADS="$cv_thread" \
+    -v "$(pwd)":/app:Z \
+    pod-yolo
