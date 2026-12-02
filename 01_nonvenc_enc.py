@@ -133,7 +133,7 @@ def main():
     BITRATE = '40M'
     BUFFER_SIZE = '24M'
     ENCODER = 'h264_qsv'             # h264_qsv (Intel iGPU), h264_nvenc, or libx264 (CPU)
-    OUTPUT_FOLDER = 'pc_4k_12M_trial_v6'
+    OUTPUT_FOLDER = f"pc_{SIZE}_{BITRATE}_{time.strftime('%Y-%m-%d_%H-%M-%S')}"
     DURATION_S = 600
     INTERVAL_S = 1.0
     MEDIA_URL = 'rtsp://127.0.0.1:8554/camera'
