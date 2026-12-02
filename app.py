@@ -19,8 +19,8 @@ import psutil
 import torch
 
 # Core configuration via environment variables
-RTSP_IN = os.getenv("RTSP_URL", "rtsp://localhost:8554/live/theta")
-RTMP_OUT = os.getenv("OUT_RTMP", "rtmp://localhost:1935/live/theta_blurred")
+RTSP_IN = os.getenv("RTSP_URL", "rtsp://localhost:9554/live/theta")
+RTMP_OUT = os.getenv("OUT_RTMP", "rtmp://localhost:9935/live/theta_blurred")
 MODE = os.getenv("ANONYMIZATION_MODE", "YOLO").upper()
 MODEL_PATHS = {
     "YOLO": "yolov8n-face.pt",

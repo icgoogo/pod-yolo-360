@@ -50,8 +50,8 @@ def main():
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     streams = {
-        "blurred": (f"rtsp://{args.host}:8554/live/theta_blurred", ["-rtsp_transport", "tcp"]),
-        "raw": (f"rtmp://{args.host}:1935/live/theta", ["-rw_timeout", "5000000"]),
+        "blurred": (f"rtsp://{args.host}:9554/live/theta_blurred", ["-rtsp_transport", "tcp"]),
+        "raw": (f"rtmp://{args.host}:9935/live/theta", ["-rw_timeout", "5000000"]),
     }
 
     stamp = time.strftime("%Y%m%d_%H%M%S")

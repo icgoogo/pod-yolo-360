@@ -6,7 +6,7 @@ set -m
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
 run_id="${1:-${RUN_ID:-4k}}"
-src="${2:-${SRC:-rtsp://localhost:8554/live/theta}}"
+src="${2:-${SRC:-rtsp://localhost:9554/live/theta}}"
 dec="${3:-${DEC:-nvdec}}"
 mode="${4:-${MODE:-PASSTHROUGH}}"
 imgsz="${5:-${IMGSZ:-640}}"
@@ -96,7 +96,7 @@ podman run --rm --name "$container_name" \
   --network host \
   -e RUN_ID="$run_id" \
   -e RTSP_URL="$src" \
-  -e OUT_RTMP="rtmp://localhost:1935/live/theta_blurred" \
+  -e OUT_RTMP="rtmp://localhost:9935/live/theta_blurred" \
   -e DECODE_BACKEND="$dec" \
   -e ANONYMIZATION_MODE="$mode" \
   -e IMGSZ="$imgsz" \
@@ -120,7 +120,7 @@ if [[ "$record" == 1 ]]; then
     check_running "$NET_PID" "Network logger"
     if stream_type=$(timeout 5s ffprobe -v error -rtsp_transport tcp \
         -select_streams v:0 -show_entries stream=codec_type -of csv=p=0 \
-        rtsp://127.0.0.1:8554/live/theta_blurred 2>/dev/null) && [[ "$stream_type" == video* ]]; then
+        rtsp://127.0.0.1:9554/live/theta_blurred 2>/dev/null) && [[ "$stream_type" == video* ]]; then
       break
     fi
     if (( SECONDS >= deadline )); then
