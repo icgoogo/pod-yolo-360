@@ -130,7 +130,7 @@ def main():
     SIZE = '3840x1920'
     FPS = 30                        # DirectShow capture rate
     QSV_FPS = 30                    # Set to 24 for a lower-load encode
-    BITRATE = '12M'
+    BITRATE = '40M'
     BUFFER_SIZE = '24M'
     ENCODER = 'h264_qsv'             # h264_qsv (Intel iGPU), h264_nvenc, or libx264 (CPU)
     OUTPUT_FOLDER = 'pc_4k_12M_trial_v6'
