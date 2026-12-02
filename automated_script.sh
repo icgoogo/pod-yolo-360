@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Give the recorder its own process group so it and FFmpeg can finalize on Ctrl+C.
-set -m
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
@@ -16,26 +14,14 @@ sink="${8:-${SINK:-rtmp}}"
 bitrate="${9:-${BITRATE:-40M}}"
 cv_thread="${10:-${CV_THREAD:-4}}"
 dur="${11:-${RUN_SECONDS:-0}}"
-record_seconds="${RECORD_SECONDS:-15}"
 
 if [[ ! "$run_id" =~ ^[[:alnum:]_.-]+$ ]]; then
   echo "[ERROR] Use only letters, numbers, dots, underscores or hyphens in RUN_ID." >&2
   exit 1
 fi
-if [[ ! "$dur" =~ ^[0-9]+([.][0-9]+)?$ || ! "$record_seconds" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-  echo "[ERROR] RUN_SECONDS and RECORD_SECONDS must be nonnegative numbers." >&2
+if [[ ! "$dur" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  echo "[ERROR] RUN_SECONDS must be a nonnegative number." >&2
   exit 1
-fi
-
-record=0
-if [[ "$enc" == 1 && "${sink,,}" == rtmp && ! "$record_seconds" =~ ^0+([.]0+)?$ ]]; then
-  record=1
-  for cmd in ffmpeg ffprobe timeout; do
-    if ! command -v "$cmd" >/dev/null; then
-      echo "[ERROR] $cmd is required for recording." >&2
-      exit 1
-    fi
-  done
 fi
 
 stamp="$(date +%Y%m%d_%H%M%S)"
@@ -46,16 +32,11 @@ container_name="pod-yolo-${run_id}"
 net_csv="$out_dir/net_raw_${stamp}.csv"
 NET_PID=""
 APP_PID=""
-RECORD_PID=""
 
 cleanup() {
   if [[ -n "$NET_PID" ]]; then
     kill -TERM "$NET_PID" 2>/dev/null || true
     wait "$NET_PID" 2>/dev/null || true
-  fi
-  if [[ -n "$RECORD_PID" ]]; then
-    kill -INT -- "-$RECORD_PID" 2>/dev/null || true
-    wait "$RECORD_PID" 2>/dev/null || true
   fi
   if [[ -n "$APP_PID" ]]; then
     podman stop --ignore --time 15 "$container_name" >/dev/null ||
@@ -111,46 +92,6 @@ podman run --rm --name "$container_name" \
   -v "$HOME/work":/work:ro \
   pod-yolo &
 APP_PID=$!
-
-if [[ "$record" == 1 ]]; then
-  echo "[INFO] Waiting for the blurred stream before recording."
-  deadline=$((SECONDS + 60))
-  while true; do
-    check_running "$APP_PID" "Podman app"
-    check_running "$NET_PID" "Network logger"
-    if stream_type=$(timeout 5s ffprobe -v error -rtsp_transport tcp \
-        -select_streams v:0 -show_entries stream=codec_type -of csv=p=0 \
-        rtsp://127.0.0.1:9554/live/theta_blurred 2>/dev/null) && [[ "$stream_type" == video* ]]; then
-      break
-    fi
-    if (( SECONDS >= deadline )); then
-      echo "[ERROR] The blurred stream did not become readable within 60 seconds." >&2
-      exit 1
-    fi
-    sleep 1
-  done
-  check_running "$APP_PID" "Podman app"
-  check_running "$NET_PID" "Network logger"
-
-  python3 record_incoming.py "$record_seconds" 127.0.0.1 both --out-dir "$out_dir" &
-  RECORD_PID=$!
-  while kill -0 "$RECORD_PID" 2>/dev/null; do
-    check_running "$APP_PID" "Podman app"
-    check_running "$NET_PID" "Network logger"
-    sleep 1
-  done
-  status=0
-  wait "$RECORD_PID" || status=$?
-  RECORD_PID=""
-  if (( status != 0 )); then
-    echo "[ERROR] Recorder exited with status $status." >&2
-    exit "$status"
-  fi
-
-  if [[ "$dur" =~ ^0+([.]0+)?$ ]]; then
-    podman stop --ignore --time 15 "$container_name" >/dev/null
-  fi
-fi
 
 while kill -0 "$APP_PID" 2>/dev/null; do
   check_running "$NET_PID" "Network logger"
