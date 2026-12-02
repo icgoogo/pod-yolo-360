@@ -42,7 +42,7 @@ RUN_SECONDS = float(os.getenv("RUN_SECONDS", "0"))
 RUN_ID = os.getenv("RUN_ID") or time.strftime("%Y%m%d_%H%M%S")
 OUT_DIR = Path(os.getenv("OUT_DIR", "/app/output")) / RUN_ID
 
-CONF_THRESH = float(os.getenv("CONF_THRESH", "0.2"))
+CONF_THRESH = float(os.getenv("CONF_THRESH", "0.6" if MODE == "RTDETR" else "0.3"))
 PERSON_MODE = MODE in {"YOLO-PERSON", "RTDETR"}
 BOX_MARGIN = float(os.getenv("BOX_MARGIN", "0.001" if PERSON_MODE else "0.23"))
 HEAD_RATIO = float(os.getenv("HEAD_RATIO", "0.35" if PERSON_MODE else "0.0"))
