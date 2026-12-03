@@ -337,6 +337,9 @@ def main():
     input_opts = ["-rtsp_transport", "tcp", "-timeout", "5000000"] if is_rtsp else []
 
     source, fps = probe_input(RTSP_IN, input_opts)
+    if not is_rtsp and ENCODE:
+        input_opts = ["-re"]
+
     width, height = source["width"], source["height"]
     # Always preserve native aspect ratio (fixes 2:1 stretching bug)
     input_h = IMGSZ

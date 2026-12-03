@@ -246,13 +246,13 @@ def main():
     CAPTURE_SIZE, SIZE = resolutions[args.size]
     FPS = 30                        # DirectShow capture rate
     QSV_FPS = 30                    # Set to 24 for a lower-load encode
-    BITRATE = '2M'
-    BUFFER_SIZE = '4M'
+    BITRATE = '40M'
+    BUFFER_SIZE = '80M'
     ENCODER = 'h264_qsv'             # h264_qsv (Intel iGPU), h264_nvenc, or libx264 (CPU)
     RUN_ID = os.getenv('RUN_ID') or datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d_%H%M%S_%fZ')
     OUTPUT_FOLDER = f'pc_{SIZE}_{BITRATE}_{RUN_ID}_{args.stage}'
     DURATION_S = args.seconds
-    INTERVAL_S = 1.0
+    INTERVAL_S = 1.0    
     MEDIA_URL = os.getenv('PC_MEDIA_URL') or 'rtsp://127.0.0.1:8554/' + ('camera_local' if args.stage == 'PC03' else 'camera')
     METRICS_URL = os.getenv('PC_METRICS_URL') or 'http://127.0.0.1:9998/metrics'
     PATH_NAME = urlsplit(MEDIA_URL).path.strip('/')
