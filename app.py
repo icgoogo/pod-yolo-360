@@ -23,7 +23,7 @@ RTSP_IN = os.getenv("RTSP_URL", "rtsp://localhost:9554/live/theta")
 RTMP_OUT = os.getenv("OUT_RTMP", "rtmp://localhost:9935/live/theta_blurred")
 MODE = os.getenv("ANONYMIZATION_MODE", "YOLO").upper()
 MODEL_PATHS = {
-    "YOLO": "yolov8n-face.pt",
+    "YOLO": "yolov8n-face-2.pt",
     "YOLO-PERSON": "yolo26n.pt",
     "YUNET": "face_detection_yunet_2023mar.onnx",
     "RTDETR": "rtdetr_v2_r18vd",
